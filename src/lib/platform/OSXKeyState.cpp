@@ -180,29 +180,34 @@ bool isModifier(uint8_t virtualKey)
 
 AutoTISInputSourceRef copyKeyboardLayoutForKeyTranslation()
 {
-  std::lock_guard<std::mutex> lock(g_tisMutex);
+  AutoTISInputSourceRef result;
+  runOnMainTISQueue([&] {
+    std::lock_guard<std::mutex> lock(g_tisMutex);
 
-  AutoTISInputSourceRef keyboardLayout(TISCopyCurrentKeyboardLayoutInputSource(), CFRelease);
-  AutoTISInputSourceRef inputSource(TISCopyCurrentKeyboardInputSource(), CFRelease);
+    AutoTISInputSourceRef keyboardLayout(TISCopyCurrentKeyboardLayoutInputSource(), CFRelease);
+    AutoTISInputSourceRef inputSource(TISCopyCurrentKeyboardInputSource(), CFRelease);
 
-  const bool inputSourceHasLayout =
-      inputSource && TISGetInputSourceProperty(inputSource.get(), kTISPropertyUnicodeKeyLayoutData) != nullptr;
+    const bool inputSourceHasLayout =
+        inputSource && TISGetInputSourceProperty(inputSource.get(), kTISPropertyUnicodeKeyLayoutData) != nullptr;
 
-  CFBooleanRef isSelectCapable = nullptr;
-  if (keyboardLayout) {
-    isSelectCapable =
-        (CFBooleanRef)TISGetInputSourceProperty(keyboardLayout.get(), kTISPropertyInputSourceIsSelectCapable);
-  }
-  const bool keyboardLayoutIsSelectCapable = isSelectCapable && CFBooleanGetValue(isSelectCapable);
-
-  if (inputSource && keyboardLayout && !inputSourceHasLayout && !keyboardLayoutIsSelectCapable) {
-    AutoTISInputSourceRef asciiKeyboardLayout(TISCopyCurrentASCIICapableKeyboardLayoutInputSource(), CFRelease);
-    if (asciiKeyboardLayout) {
-      return asciiKeyboardLayout;
+    CFBooleanRef isSelectCapable = nullptr;
+    if (keyboardLayout) {
+      isSelectCapable =
+          (CFBooleanRef)TISGetInputSourceProperty(keyboardLayout.get(), kTISPropertyInputSourceIsSelectCapable);
     }
-  }
+    const bool keyboardLayoutIsSelectCapable = isSelectCapable && CFBooleanGetValue(isSelectCapable);
 
-  return keyboardLayout;
+    if (inputSource && keyboardLayout && !inputSourceHasLayout && !keyboardLayoutIsSelectCapable) {
+      AutoTISInputSourceRef asciiKeyboardLayout(TISCopyCurrentASCIICapableKeyboardLayoutInputSource(), CFRelease);
+      if (asciiKeyboardLayout) {
+        result = std::move(asciiKeyboardLayout);
+        return;
+      }
+    }
+
+    result = std::move(keyboardLayout);
+  });
+  return result;
 }
 
 } // namespace
@@ -333,8 +338,10 @@ KeyButton OSXKeyState::mapKeyFromEvent(KeyIDs &ids, KeyModifierMask *maskOut, CG
   CFDataRef ref = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_tisMutex);
-    if (currentKeyboardLayout)
-      ref = (CFDataRef)TISGetInputSourceProperty(currentKeyboardLayout.get(), kTISPropertyUnicodeKeyLayoutData);
+    runOnMainTISQueue([&] {
+      if (currentKeyboardLayout)
+        ref = (CFDataRef)TISGetInputSourceProperty(currentKeyboardLayout.get(), kTISPropertyUnicodeKeyLayoutData);
+    });
   }
 
   if (!currentKeyboardLayout) {
@@ -472,9 +479,11 @@ int32_t OSXKeyState::pollActiveGroup() const
   CFDataRef id = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_tisMutex);
-    keyboardLayout = AutoTISInputSourceRef(TISCopyCurrentKeyboardLayoutInputSource(), CFRelease);
-    if (keyboardLayout)
-      id = (CFDataRef)TISGetInputSourceProperty(keyboardLayout.get(), kTISPropertyInputSourceID);
+    runOnMainTISQueue([&] {
+      keyboardLayout = AutoTISInputSourceRef(TISCopyCurrentKeyboardLayoutInputSource(), CFRelease);
+      if (keyboardLayout)
+        id = (CFDataRef)TISGetInputSourceProperty(keyboardLayout.get(), kTISPropertyInputSourceID);
+    });
   }
 
   GroupMap::const_iterator i = m_groupMap.find(id);
@@ -513,7 +522,9 @@ void OSXKeyState::getKeyMap(deskflow::KeyMap &keyMap)
       CFDataRef id = nullptr;
       {
         std::lock_guard<std::mutex> lock(g_tisMutex);
-        id = (CFDataRef)TISGetInputSourceProperty(keyboardLayout, kTISPropertyInputSourceID);
+        runOnMainTISQueue([&] {
+          id = (CFDataRef)TISGetInputSourceProperty(keyboardLayout, kTISPropertyInputSourceID);
+        });
       }
       m_groupMap[id] = g;
     }
@@ -532,7 +543,9 @@ void OSXKeyState::getKeyMap(deskflow::KeyMap &keyMap)
     CFDataRef resourceRef = nullptr;
     {
       std::lock_guard<std::mutex> lock(g_tisMutex);
-      resourceRef = (CFDataRef)TISGetInputSourceProperty(keyboardLayout, kTISPropertyUnicodeKeyLayoutData);
+      runOnMainTISQueue([&] {
+        resourceRef = (CFDataRef)TISGetInputSourceProperty(keyboardLayout, kTISPropertyUnicodeKeyLayoutData);
+      });
     }
 
     layoutValid = resourceRef != nullptr;
@@ -934,7 +947,7 @@ bool OSXKeyState::getGroups(AutoCFArray &groups) const
   AutoCFArray kbds(nullptr, CFRelease);
   {
     std::lock_guard<std::mutex> lock(g_tisMutex);
-    kbds = AutoCFArray(TISCreateInputSourceList(dict.get(), false), CFRelease);
+    runOnMainTISQueue([&] { kbds = AutoCFArray(TISCreateInputSourceList(dict.get(), false), CFRelease); });
   }
 
   if (CFArrayGetCount(kbds.get()) > 0) {
@@ -957,9 +970,11 @@ void OSXKeyState::setGroup(int32_t group)
   CFBooleanRef canBeSetted = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_tisMutex);
-    AutoTISInputSourceRef source(TISCopyCurrentKeyboardInputSource(), CFRelease);
-    if (source)
-      canBeSetted = (CFBooleanRef)TISGetInputSourceProperty(source.get(), kTISPropertyInputSourceIsEnableCapable);
+    runOnMainTISQueue([&] {
+      AutoTISInputSourceRef source(TISCopyCurrentKeyboardInputSource(), CFRelease);
+      if (source)
+        canBeSetted = (CFBooleanRef)TISGetInputSourceProperty(source.get(), kTISPropertyInputSourceIsEnableCapable);
+    });
   }
   if (!canBeSetted) {
     LOG_WARN("needed keyboard layout is disabled for programmatically selection");
@@ -968,9 +983,11 @@ void OSXKeyState::setGroup(int32_t group)
 
   {
     std::lock_guard<std::mutex> lock(g_tisMutex);
-    if (TISSelectInputSource(keyboardLayout) != noErr) {
-      LOG_WARN("failed to set needed keyboard layout");
-    }
+    runOnMainTISQueue([&] {
+      if (TISSelectInputSource(keyboardLayout) != noErr) {
+        LOG_WARN("failed to set needed keyboard layout");
+      }
+    });
   }
 
   LOG_VERBOSE("keyboard layout change to %d", group);
