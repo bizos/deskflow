@@ -180,7 +180,7 @@ bool isModifier(uint8_t virtualKey)
 
 AutoTISInputSourceRef copyKeyboardLayoutForKeyTranslation()
 {
-  AutoTISInputSourceRef result;
+  AutoTISInputSourceRef result(nullptr, CFRelease);
   runOnMainTISQueue([&] {
     std::lock_guard<std::mutex> lock(g_tisMutex);
 
@@ -207,7 +207,7 @@ AutoTISInputSourceRef copyKeyboardLayoutForKeyTranslation()
 
     result = std::move(keyboardLayout);
   });
-  return result;
+  return std::move(result);
 }
 
 } // namespace
