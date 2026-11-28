@@ -34,6 +34,8 @@ add_library(${lib_name} STATIC ${PLATFORM_CODE}
   ClientApp.cpp
   ClientApp.h
   ClipboardTypes.h
+  ClipboardCompression.cpp
+  ClipboardCompression.h
   Clipboard.cpp
   Clipboard.h
   ClipboardChunk.cpp
@@ -94,6 +96,7 @@ target_link_libraries(${lib_name}
   PUBLIC
     common
     Qt6::Network
+    ZLIB::ZLIB
   PRIVATE
     platform
 )

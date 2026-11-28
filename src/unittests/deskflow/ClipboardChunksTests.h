@@ -31,6 +31,13 @@ private Q_SLOTS:
   void roundTripInputMessagesInterleavedWithChunks();
   void roundTripOverLimitKeepsInputAndLaterTransfersAlive();
 
+  // compressed transfers
+  void roundTripCompressesImagePayload();
+  void assembleDecompressesCompressedTransfer();
+  void assembleRejectsCorruptCompressedStream();
+  void assembleRejectsCompressedOverLimitSwallowsChunks();
+  void assembleRejectsCompressedInflatingBeyondDeclaredSize();
+
 private:
   Log m_log;
 };

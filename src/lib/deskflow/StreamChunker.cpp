@@ -10,6 +10,7 @@
 #include "base/IEventQueue.h"
 #include "base/Log.h"
 #include "deskflow/ClipboardChunk.h"
+#include "deskflow/ClipboardCompression.h"
 
 static const size_t g_chunkSize = 512 * 1024; // 512kb
 
@@ -17,15 +18,28 @@ void StreamChunker::sendClipboard(
     const std::string_view &data, size_t size, ClipboardID id, uint32_t sequence, IEventQueue *events, void *eventTarget
 )
 {
+  // image payloads are uncompressed DIBs tens of MiB in size, and every byte
+  // they cost on the wire delays the input messages queued behind them. shrink
+  // them first: the chunks below then carry the zlib stream, and the size
+  // header tells the receiver what it inflates back to.
+  auto compressed = deskflow::clipboard::compressForTransfer(data.substr(0, size));
+  std::string compressedStorage;
+  std::string_view wire = data.substr(0, size);
+  if (compressed) {
+    compressedStorage = std::move(compressed->data);
+    wire = compressedStorage;
+  }
+
   // send first message (data size)
-  std::string dataSize = QString::number(size).toStdString();
+  std::string dataSize = compressed ? deskflow::clipboard::encodeCompressedSizeHeader(wire.size(), size)
+                                    : deskflow::clipboard::encodeSizeHeader(size);
   ClipboardChunk *sizeMessage = ClipboardChunk::start(id, sequence, dataSize);
 
   // [clipboard-debug] temporary instrumentation
-  const size_t chunkCount = (size + g_chunkSize - 1) / g_chunkSize;
+  const size_t chunkCount = (wire.size() + g_chunkSize - 1) / g_chunkSize;
   LOG_DEBUG(
       "[clipboard-debug] send begin id=%d seq=%u total=%zu chunkSize=%zu chunkCount=%zu declaredHeader=%s", id,
-      sequence, size, g_chunkSize, chunkCount, dataSize.c_str()
+      sequence, wire.size(), g_chunkSize, chunkCount, dataSize.c_str()
   );
 
   events->addEvent(Event(EventTypes::ClipboardSending, eventTarget, sizeMessage));
@@ -37,11 +51,11 @@ void StreamChunker::sendClipboard(
 
   while (true) {
     // make sure we don't read too much from the mock data.
-    if (sentLength + chunkSize > size) {
-      chunkSize = size - sentLength;
+    if (sentLength + chunkSize > wire.size()) {
+      chunkSize = wire.size() - sentLength;
     }
 
-    std::string chunk(data.substr(sentLength, chunkSize).data(), chunkSize);
+    std::string chunk(wire.substr(sentLength, chunkSize));
     ClipboardChunk *dataChunk = ClipboardChunk::data(id, sequence, chunk);
 
     // [clipboard-debug] temporary instrumentation
@@ -52,7 +66,7 @@ void StreamChunker::sendClipboard(
     events->addEvent(Event(EventTypes::ClipboardSending, eventTarget, dataChunk));
 
     sentLength += chunkSize;
-    if (sentLength == size) {
+    if (sentLength == wire.size()) {
       break;
     }
   }
@@ -66,8 +80,14 @@ void StreamChunker::sendClipboard(
   // not that they reached the wire. the queue drains later, one chunk per
   // event loop iteration.
   LOG_DEBUG(
-      "[clipboard-debug] send queued id=%d seq=%u queuedBytes=%zu chunks=%zu (queued, not yet on the wire)", id,
-      sequence, sentLength, chunkIndex
+      "[clipboard-debug] send queued id=%d seq=%u queuedBytes=%zu chunks=%zu (queued, not yet on the wire)%s", id,
+      sequence, sentLength, chunkIndex, compressed ? " compressed" : ""
   );
-  LOG_DEBUG("sent clipboard size=%d", sentLength);
+  if (compressed) {
+    LOG_DEBUG(
+        "sent clipboard compressed: %zu bytes -> %zu on the wire (%d%% of original)", size, sentLength,
+        static_cast<int>(sentLength * 100 / size)
+    );
+  }
+  LOG_DEBUG("sent clipboard size=%zu", sentLength);
 }

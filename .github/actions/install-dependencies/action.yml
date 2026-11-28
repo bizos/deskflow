@@ -78,7 +78,7 @@ runs:
       id: vcpkg
       uses: johnwason/vcpkg-action@v8
       with:
-        pkgs: openssl
+        pkgs: openssl zlib
         extra-args: --classic --host-triplet=${{inputs.vcpkg-triplet}}
         triplet: ${{inputs.vcpkg-triplet}}
         token: ${{ github.token }}

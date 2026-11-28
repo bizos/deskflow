@@ -8,6 +8,7 @@
 #include "ClipboardChunksTests.h"
 
 #include "deskflow/ClipboardChunk.h"
+#include "deskflow/ClipboardCompression.h"
 #include "deskflow/ProtocolTypes.h"
 #include "deskflow/ProtocolUtil.h"
 #include "deskflow/StreamChunker.h"
@@ -592,7 +593,14 @@ void ClipboardChunksTests::roundTripSizes()
   ImmediateSendQueue queue(&wire);
   StreamChunker::sendClipboard(payload, payload.size(), 0, 1, &queue, &queue);
 
-  QCOMPARE(queue.queued(), expectedChunkCount(payload.size()));
+  // small payloads are never compressed, so they always use exactly one data
+  // chunk; image payloads above the threshold come back as a zlib stream and
+  // use fewer
+  QVERIFY2(
+      queue.queued() <= expectedChunkCount(payload.size()),
+      qPrintable(label + ": more chunks than the uncompressed payload needs")
+  );
+  QCOMPARE(queue.queued(), static_cast<size_t>(3));
 
   std::string cached;
   ClipboardChunkAssemblyState state;
@@ -716,13 +724,197 @@ void ClipboardChunksTests::roundTripOverLimitKeepsInputAndLaterTransfersAlive()
 
   QVERIFY2(!result.unknownCode, "refusing an oversize clipboard desynced the stream");
   QCOMPARE(result.errors, static_cast<size_t>(0));
-  // start, 45 data chunks and end were all read and thrown away
-  QCOMPARE(result.rejected, expectedChunkCount(payload.size()));
+  // start, the data chunks and end were all read and thrown away. the image
+  // travels compressed now, so there are fewer chunks than the uncompressed
+  // form would need, but at least start + one chunk + end were refused
+  QVERIFY2(
+      result.rejected >= 3, "refused fewer messages than start, one chunk and end"
+  );
+  QVERIFY2(
+      result.rejected <= expectedChunkCount(payload.size()),
+      "refused more messages than the uncompressed payload needs"
+  );
   QCOMPARE(result.finished, static_cast<size_t>(1));
   QCOMPARE(result.assembled, text);
   QCOMPARE(result.entersSeen, static_cast<size_t>(1));
   QCOMPARE(result.mouseMovesSeen, static_cast<size_t>(5));
   QVERIFY(!state.active);
+}
+
+void ClipboardChunksTests::roundTripCompressesImagePayload()
+{
+  // a full screen DIB compresses to a fraction of its size, so the transfer
+  // uses far fewer 512 KiB chunks. this is the property that keeps the input
+  // messages queued behind the clipboard from waiting seconds on the wire.
+  const auto payload = makeDib(3360, 1728);
+
+  MemoryStream wire;
+  ImmediateSendQueue queue(&wire);
+  StreamChunker::sendClipboard(payload, payload.size(), 0, 1, &queue, &queue);
+
+  QVERIFY2(
+      queue.queued() < expectedChunkCount(payload.size()),
+      qPrintable(QStringLiteral("payload was not compressed: %1 chunks for a %2 byte image")
+                     .arg(queue.queued())
+                     .arg(payload.size()))
+  );
+  QVERIFY(queue.queued() >= 3);
+
+  std::string cached;
+  ClipboardChunkAssemblyState state;
+  const auto result = drain(&wire, k32MiB, cached, state);
+
+  QVERIFY2(!result.unknownCode, "compressed transfer desynced the stream");
+  QCOMPARE(result.errors, static_cast<size_t>(0));
+  QCOMPARE(result.rejected, static_cast<size_t>(0));
+  QCOMPARE(result.finished, static_cast<size_t>(1));
+  QVERIFY2(result.assembled == payload, "compressed payload came back altered");
+  QVERIFY(!state.active);
+}
+
+void ClipboardChunksTests::assembleDecompressesCompressedTransfer()
+{
+  // a payload above the compression threshold, built by hand so the compressed
+  // form and its header are exactly the ones the wire carries
+  const auto payload = makeDib(300, 300);
+  const auto compressed = deskflow::clipboard::compressForTransfer(payload);
+  QVERIFY2(compressed.has_value(), "compressible payload failed to compress");
+  QVERIFY(compressed->data.size() < payload.size());
+
+  MemoryStream stream;
+  stream.push(encodeClipboardMsg(
+      0, 7, ChunkType::DataStart,
+      deskflow::clipboard::encodeCompressedSizeHeader(compressed->data.size(), payload.size())
+  ));
+  const std::string wire = compressed->data;
+  size_t offset = 0;
+  while (offset < wire.size()) {
+    const size_t take = std::min<size_t>(512, wire.size() - offset);
+    stream.push(encodeClipboardMsg(0, 7, ChunkType::DataChunk, wire.substr(offset, take)));
+    offset += take;
+  }
+  stream.push(encodeClipboardMsg(0, 7, ChunkType::DataEnd, ""));
+
+  std::string cached;
+  ClipboardID id = kClipboardEnd;
+  uint32_t seq = 0;
+  ClipboardChunkAssemblyState state;
+
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, k32MiB), TransferState::Started);
+  // feed the compressed chunks one at a time the way handleData would
+  while (cached.size() < wire.size()) {
+    if (ClipboardChunk::assemble(&stream, cached, id, seq, state, k32MiB) == TransferState::Error) {
+      QFAIL("unexpected hard error while assembling compressed chunks");
+    }
+  }
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, k32MiB), TransferState::Finished);
+
+  QCOMPARE(cached.size(), payload.size());
+  QVERIFY2(cached == payload, "assembled payload differs from the original");
+  QVERIFY(!state.active);
+}
+
+void ClipboardChunksTests::assembleRejectsCorruptCompressedStream()
+{
+  // the header promises an inflatable payload but the zlib stream is garbage:
+  // the transfer is dropped, the stream stays in sync, and the next clipboard
+  // still works
+  MemoryStream stream;
+  stream.push(encodeClipboardMsg(0, 7, ChunkType::DataStart, "z:4:100"));
+  stream.push(encodeClipboardMsg(0, 7, ChunkType::DataChunk, "junk"));
+  stream.push(encodeClipboardMsg(0, 7, ChunkType::DataEnd, ""));
+  // a follow-up legacy transfer must still be understood
+  stream.push(encodeClipboardMsg(0, 8, ChunkType::DataStart, "2"));
+  stream.push(encodeClipboardMsg(0, 8, ChunkType::DataChunk, "hi"));
+  stream.push(encodeClipboardMsg(0, 8, ChunkType::DataEnd, ""));
+
+  std::string cached;
+  ClipboardID id = kClipboardEnd;
+  uint32_t seq = 0;
+  ClipboardChunkAssemblyState state;
+
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, k32MiB), TransferState::Started);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, k32MiB), TransferState::InProgress);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, k32MiB), TransferState::Rejected);
+
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, k32MiB), TransferState::Started);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, k32MiB), TransferState::InProgress);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, k32MiB), TransferState::Finished);
+  QCOMPARE(cached, std::string("hi"));
+}
+
+void ClipboardChunksTests::assembleRejectsCompressedOverLimitSwallowsChunks()
+{
+  // the limit applies to the inflated size: a transfer that decompresses past
+  // it is refused up front and the chunks already queued are swallowed
+  MemoryStream stream;
+  stream.push(encodeClipboardMsg(0, 7, ChunkType::DataStart, "z:10:100"));
+  stream.push(encodeClipboardMsg(0, 7, ChunkType::DataChunk, "0123456789"));
+  stream.push(encodeClipboardMsg(0, 7, ChunkType::DataEnd, ""));
+  stream.push(encodeClipboardMsg(0, 8, ChunkType::DataStart, "2"));
+  stream.push(encodeClipboardMsg(0, 8, ChunkType::DataChunk, "ok"));
+  stream.push(encodeClipboardMsg(0, 8, ChunkType::DataEnd, ""));
+
+  std::string cached;
+  ClipboardID id = kClipboardEnd;
+  uint32_t seq = 0;
+  ClipboardChunkAssemblyState state;
+
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4), TransferState::Rejected);
+  QVERIFY(cached.empty());
+  // discarding: the chunks of the refused transfer are eaten, not orphaned
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4), TransferState::Rejected);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4), TransferState::Rejected);
+
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4), TransferState::Started);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4), TransferState::InProgress);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4), TransferState::Finished);
+  QCOMPARE(cached, std::string("ok"));
+}
+
+void ClipboardChunksTests::assembleRejectsCompressedInflatingBeyondDeclaredSize()
+{
+  // the header lies: the stream inflates to more than the declared size. the
+  // decompressor is bounded by the declared size, so this fails instead of
+  // allocating as much as the stream wants
+  const size_t realSize = 256 * 1024;
+  std::string payload(realSize, '\0');
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<char>(i % 251);
+  }
+  const auto compressed = deskflow::clipboard::compressForTransfer(payload);
+  QVERIFY2(compressed.has_value(), "payload failed to compress");
+  // declared well below the real inflated size, yet within the limit
+  const size_t declaredSize = realSize / 10;
+
+  MemoryStream stream;
+  // declare a tenth of the real inflated size
+  stream.push(encodeClipboardMsg(
+      0, 7, ChunkType::DataStart,
+      deskflow::clipboard::encodeCompressedSizeHeader(compressed->data.size(), declaredSize)
+  ));
+  stream.push(encodeClipboardMsg(0, 7, ChunkType::DataChunk, compressed->data));
+  stream.push(encodeClipboardMsg(0, 7, ChunkType::DataEnd, ""));
+  // the connection must survive for the next transfer
+  stream.push(encodeClipboardMsg(0, 8, ChunkType::DataStart, "2"));
+  stream.push(encodeClipboardMsg(0, 8, ChunkType::DataChunk, "hi"));
+  stream.push(encodeClipboardMsg(0, 8, ChunkType::DataEnd, ""));
+
+  std::string cached;
+  ClipboardID id = kClipboardEnd;
+  uint32_t seq = 0;
+  ClipboardChunkAssemblyState state;
+
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, k32MiB), TransferState::Started);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, k32MiB), TransferState::InProgress);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, k32MiB), TransferState::Rejected);
+  QVERIFY(cached.empty());
+  QVERIFY(!state.active);
+
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, k32MiB), TransferState::Started);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, k32MiB), TransferState::InProgress);
+  QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, k32MiB), TransferState::Finished);
+  QCOMPARE(cached, std::string("hi"));
 }
 
 QTEST_MAIN(ClipboardChunksTests)

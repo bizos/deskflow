@@ -24,6 +24,16 @@ struct ClipboardChunkAssemblyState
   size_t expectedSize = 0;
   bool active = false;
   /**
+   * @brief The transfer is compressed and inflates to originalSize bytes
+   *
+   * Set from the "z:<compressedSize>:<originalSize>" form of the size
+   * header. expectedSize stays the wire (compressed) size because that is
+   * what the chunks accumulate; originalSize is what the payload must
+   * inflate to, and what the size limit applies to.
+   */
+  bool compressed = false;
+  size_t originalSize = 0;
+  /**
    * @brief This transfer was refused and its remaining chunks are being eaten
    *
    * Set when the declared size is over the local limit. The sender has already

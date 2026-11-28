@@ -8,6 +8,7 @@
 
 #include "base/Log.h"
 #include "base/String.h"
+#include "deskflow/ClipboardCompression.h"
 #include "deskflow/ProtocolTypes.h"
 #include "deskflow/ProtocolUtil.h"
 #include "io/IStream.h"
@@ -104,9 +105,8 @@ TransferState ClipboardChunk::assemble(
   }
 
   if (mark == ChunkType::DataStart) {
-    bool ok = false;
-    const auto expected = QString::fromStdString(data).toULongLong(&ok);
-    if (!ok || expected > std::numeric_limits<size_t>::max()) {
+    const auto header = deskflow::clipboard::decodeSizeHeader(data);
+    if (!header) {
       LOG_ERR("clipboard invalid size header: %s", data.c_str());
       reset();
       return Rejected;
@@ -114,18 +114,22 @@ TransferState ClipboardChunk::assemble(
 
     clearCachedData(dataCached);
     state = {};
-    state.expectedSize = static_cast<size_t>(expected);
+    state.expectedSize = header->transferSize;
+    state.compressed = header->compressed;
+    state.originalSize = header->originalSize;
     state.active = true;
 
-    if (state.expectedSize > maxDataSize) {
+    // the limit applies to the real content: a compressed transfer that
+    // inflates past the limit is refused just like an uncompressed one,
+    // while a large-but-compressible image within the limit goes through.
+    if (state.originalSize > maxDataSize) {
       LOG_WARN(
-          "refusing clipboard, size %zu exceeds limit %zu; dropping this clipboard only", state.expectedSize,
+          "refusing clipboard, size %zu exceeds limit %zu; dropping this clipboard only", state.originalSize,
           maxDataSize
       );
-      // [clipboard-debug] temporary instrumentation
       LOG_DEBUG(
-          "[clipboard-debug] recv REJECT id=%d seq=%u declared=%zu limit=%zu (declared exceeds local limit)", id,
-          sequence, state.expectedSize, maxDataSize
+          "[clipboard-debug] recv REJECT id=%d seq=%u declared=%zu inflated=%zu limit=%zu (declared exceeds limit)", id,
+          sequence, state.expectedSize, state.originalSize, maxDataSize
       );
       // stay active so the chunks the peer has already queued are eaten rather
       // than mistaken for orphans; DataEnd clears the state again.
@@ -135,8 +139,8 @@ TransferState ClipboardChunk::assemble(
 
     LOG_DEBUG("start receiving clipboard data, expected size=%zu", state.expectedSize);
     LOG_DEBUG(
-        "[clipboard-debug] recv start id=%d seq=%u declared=%zu limit=%zu", id, sequence, state.expectedSize,
-        maxDataSize
+        "[clipboard-debug] recv start id=%d seq=%u declared=%zu limit=%zu%s", id, sequence, state.expectedSize,
+        maxDataSize, state.compressed ? " (compressed)" : ""
     );
     return Started;
   } else if (mark == ChunkType::DataChunk) {
@@ -200,6 +204,19 @@ TransferState ClipboardChunk::assemble(
       );
       reset();
       return Rejected;
+    }
+
+    if (state.compressed) {
+      // the payload is the zlib stream; the assembled clipboard handed back
+      // to the caller is the inflated original
+      auto inflated = deskflow::clipboard::decompressForTransfer(dataCached, state.originalSize);
+      if (!inflated) {
+        LOG_ERR("corrupted compressed clipboard, wire size=%zu declared inflated size=%zu", dataCached.size(),
+                state.originalSize);
+        reset();
+        return Rejected;
+      }
+      dataCached = std::move(*inflated);
     }
     // [clipboard-debug] temporary instrumentation
     LOG_DEBUG("[clipboard-debug] recv complete id=%d seq=%u total=%zu", id, sequence, dataCached.size());
